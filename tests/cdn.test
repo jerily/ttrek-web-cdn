@@ -1,0 +1,104 @@
+package require tcltest
+package require ttrek-web-cdn 0.1.0
+namespace import ::tcltest::test
+namespace eval ::cdn_test {
+    proc node {args} {
+        list M [dict create files [list L [lmap path $args {list S $path}]]]
+    }
+    proc write {file bytes} {
+        file mkdir [file dirname $file]
+        set channel [open $file wb]
+        try {puts -nonewline $channel $bytes} finally {close $channel}
+    }
+}
+set paths {public/css/style.css public/img/mark.svg public/js/app.js public/js/view.mjs}
+set pins {ttrek-web-files {version 0.2.6 files {assets/picker.js assets/picker.css}}
+          ttrek-web-payments {version 0.2.3 files assets/checkout.js}
+          ttrek-web-components {version 0.1.18 files {} catalog components}
+          ttrek-web-widgets {version 0.2.1 files assets/widgets.js}}
+set mounts {ttrek-web-files@one /files ttrek-web-files@two /blog/files ttrek-web-payments /billing}
+set project task_[string repeat A 27]
+set run task_[string repeat b 27]
+set live [::ttrek::web::cdn::context $paths $mounts $pins https://assets.test v1/live/$project/$run]
+set preview [::ttrek::web::cdn::context $paths $mounts $pins http://d1.localhost:3119 v1/preview/$project/$run/1234567890.B-c_d]
+
+test declarations {exact paths for the right owner and a single catalog provider} -body {
+    list [::ttrek::web::cdn::declarations [::cdn_test::node public/app.js]] \
+        [::ttrek::web::cdn::declarations [::cdn_test::node assets/app.js] ttrek-web-blog] \
+        [::ttrek::web::cdn::declarations {M {catalog {S components}}} ttrek-web-components] \
+        [::ttrek::web::cdn::declarations [::cdn_test::node]] [::ttrek::web::cdn::declarations {}]
+} -result {public/app.js assets/app.js {} {} {}}
+
+test declaration-errors {reject aliases, active documents, private roots and untrusted catalog names} -body {
+    foreach path [list /public/a.css public/../a.js public/%2e/file.js public/.env.js public//a.css \
+        public/a.css?1 public/x.html public/notes.tcl public/*.js assets/a.css public/a.js.map \
+        public/[string repeat a 220]/[string repeat x 203].js] {
+        if {![catch {::ttrek::web::cdn::declarations [::cdn_test::node $path]}]} {error "accepted $path"}
+    }
+    foreach node [list {M {catalog {S components}}} {M {files {S invalid}}} {M {files {L {{N 4}}}}} \
+        {M {files {L {}} bucket {S unsafe}}} [::cdn_test::node public/a.js public/A.js]] {
+        if {![catch {::ttrek::web::cdn::declarations $node}]} {error "accepted $node"}
+    }
+} -result {}
+
+test package-routes {same owner at two mounts, special routes, unregistered local fallback} -body {
+    ::ttrek::web::cdn::with_context $live {
+        lmap route {/files/_assets/picker.js /blog/files/_assets/picker.js /billing/assets/checkout.js /_ttrek/widgets/widgets.js /legacy.js} {
+            ::ttrek::web::cdn::resolve $route
+        }
+    }
+} -result {https://assets.test/v1/pkg/ttrek-web-files/0.2.6/assets/picker.js https://assets.test/v1/pkg/ttrek-web-files/0.2.6/assets/picker.js https://assets.test/v1/pkg/ttrek-web-payments/0.2.3/assets/checkout.js https://assets.test/v1/pkg/ttrek-web-widgets/0.2.1/assets/widgets.js /legacy.js}
+
+test app-context {URLs are a metadata lookup, even for files that are not on disk} -body {
+    set urls {}
+    foreach ctx [list $live $preview [::ttrek::web::cdn::context $paths {} {}]] {
+        ::ttrek::web::cdn::with_context $ctx {
+            set url [::ttrek::web::cdn::file_url public/js/app.js]
+            if {$url ne [::ttrek::web::cdn::resolve /js/app.js]} {error "different lookup"}
+            lappend urls $url
+            if {![catch {::ttrek::web::cdn::file_url public/private.js}]} {error "undeclared file"}
+        }
+    }
+    set urls
+} -result [list https://assets.test/v1/live/$project/$run/public/js/app.js \
+    http://d1.localhost:3119/v1/preview/$project/$run/1234567890.B-c_d/public/js/app.js /js/app.js]
+
+test request-isolation {error exits and suspended requests restore the caller's context} -body {
+    set ok [::ttrek::web::cdn::with_context $live {
+        coroutine ::cdn_test::pending ::ttrek::web::cdn::with_context $preview {yield; ::ttrek::web::cdn::current}
+        catch {::ttrek::web::cdn::with_context $preview {error nested}}
+        expr {[::ttrek::web::cdn::current] eq $live && [::cdn_test::pending] eq $preview}
+    }]
+    list $ok [::ttrek::web::cdn::current]
+} -result {1 {}}
+
+test bad-origin {the app may not escape the validated deployment directory} -body {
+    list [catch {::ttrek::web::cdn::context $paths {} {} http://remote.test}] \
+        [catch {::ttrek::web::cdn::context $paths {} {} https://a.test v1/pkg/a/b}] \
+        [catch {::ttrek::web::cdn::context $paths {} {} https://a.test v1/preview/$project/$run}]
+} -result {1 1 1}
+
+test bytes {validate sibling imports, local CSS images and UTF-8 before sync} -setup {
+    set root [::tcltest::makeDirectory cdn-assets]
+    ::cdn_test::write $root/public/css/style.css {body {background-image: url("../img/mark.svg");}}
+    ::cdn_test::write $root/public/img/mark.svg {<svg xmlns="http://www.w3.org/2000/svg"><path d="M1 1"/></svg>}
+    ::cdn_test::write $root/public/js/app.js {import("./view.mjs")}
+    ::cdn_test::write $root/public/js/view.mjs {export default 0}
+} -body {
+    ::ttrek::web::cdn::validate_files $root $paths
+    set result {}
+    foreach subset [list [lrange $paths 0 2] [lrange $paths 0 0]] {
+        lappend result [catch {::ttrek::web::cdn::validate_files $root $subset}]
+    }
+    foreach {path bytes} [list public/js/view.mjs "\xff" public/img/mark.svg {<svg><script/></svg>} \
+        public/img/mark.svg {<svg><image href="https://a.test"/></svg>} public/x.png {text}] {
+        ::cdn_test::write $root/$path $bytes
+        lappend result [catch {::ttrek::web::cdn::read_file $root $path}]
+    }
+    file link -symbolic $root/public/alias $root/public/js
+    lappend result [catch {::ttrek::web::cdn::read_file $root public/alias/app.js}]
+} -cleanup {::tcltest::removeDirectory cdn-assets} -result {1 1 1 1 1 1 1}
+
+set failed $::tcltest::numTests(Failed)
+::tcltest::cleanupTests
+exit [expr {$failed != 0}]

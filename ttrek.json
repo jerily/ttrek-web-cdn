@@ -1,0 +1,15 @@
+{
+  "name": "ttrek-web-cdn",
+  "version": "0.1.0",
+  "license": "BSD-3-Clause",
+  "url": "https://github.com/jerily/ttrek-web-cdn",
+  "description": "Declare browser assets and resolve versioned web package and app file URLs.",
+  "dependencies": {
+    "tcl": ">=9.1.0,<10.0.0",
+    "tdom": "^0.9.6"
+  },
+  "build": {"default": [
+    {"cmd": "cd", "dirname": "$SOURCE_DIR"},
+    {"cmd": "make_install", "options": [{"name": "PREFIX", "value": "$INSTALL_DIR"}]}
+  ]}
+}
